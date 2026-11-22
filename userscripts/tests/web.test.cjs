@@ -24,6 +24,10 @@ function queryPage(kind, options = {}) {
     options: [{ key: 'A', text: kind === 'judgement' ? '正确' : '选项甲' }, { key: 'B', text: kind === 'judgement' ? '错误' : '选项乙' }],
     has_answer: false, conflict: false, answer_candidates: [], contributors: [],
   };
+  if (options.standard) {
+    const answer = { answer_keys: ['B'], answer_texts: [question.options[1].text], support_count: 1, contributors: [{ username: '匿名用户' }] };
+    question = { ...question, has_answer: true, standard_answer: answer, answer_source: 'standard', answer_candidates: [answer] };
+  }
   const writes = [];
   let rejectWrites = false;
   let offline = Boolean(options.offline);
@@ -55,6 +59,19 @@ function queryPage(kind, options = {}) {
   }
   return { dom, window, writes, rejectWrites() { rejectWrites = true; }, setOffline(value) { offline = value; } };
 }
+
+test('query UI shows standard answers as read-only and offers no manual answer editor', async () => {
+  const app = queryPage('judgement', { standard: true });
+  const doc = app.window.document;
+  await waitFor(() => doc.querySelector('.question-card'));
+  const card = doc.querySelector('.question-card');
+  assert(card.textContent.includes('标准答案 · 只读'));
+  assert.equal(card.querySelector('.manual-answer'), null);
+  assert.equal(card.querySelector('.option.is-answer .option-key').textContent, 'B');
+  assert(!card.textContent.includes('尚未经人工审核'));
+  assert.equal(app.writes.length, 0);
+  app.dom.window.close();
+});
 
 for (const kind of ['single', 'multiple', 'judgement']) {
   test(`query UI manually saves ${kind} answers with Token and contributor`, async () => {

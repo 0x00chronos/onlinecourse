@@ -18,6 +18,7 @@ import (
 
 	"gorm.io/gorm"
 	"onlinecourse/internal/bank"
+	"onlinecourse/internal/buildinfo"
 	"onlinecourse/internal/config"
 	"onlinecourse/internal/model"
 	"onlinecourse/internal/web"
@@ -40,6 +41,7 @@ func New(store *bank.Store, cfg config.Server, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET /api/v1/courses", a.listCourses)
 	mux.HandleFunc("POST /api/v1/courses", a.createCourse)
 	mux.HandleFunc("POST /api/v1/questions/batch", a.upload)
+	mux.HandleFunc("POST /api/v1/questions/standard-answers/batch", a.uploadStandardAnswers)
 	mux.HandleFunc("POST /api/v1/questions/search", a.search)
 	mux.HandleFunc("GET /api/v1/questions", a.listQuestions)
 	mux.HandleFunc("GET /api/v1/questions/{id}", a.getQuestion)
@@ -58,7 +60,7 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, 503, "database_unavailable", "数据库不可用")
 		return
 	}
-	writeJSON(w, 200, map[string]string{"status": "ok"})
+	writeJSON(w, 200, map[string]string{"status": "ok", "version": buildinfo.Version})
 }
 
 func (a *API) createCourse(w http.ResponseWriter, r *http.Request) {
@@ -110,16 +112,30 @@ func (a *API) listCourses(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) upload(w http.ResponseWriter, r *http.Request) {
+	a.uploadBatch(w, r, false)
+}
+
+func (a *API) uploadStandardAnswers(w http.ResponseWriter, r *http.Request) {
+	a.uploadBatch(w, r, true)
+}
+
+func (a *API) uploadBatch(w http.ResponseWriter, r *http.Request, standard bool) {
 	var in bank.BatchInput
 	if !a.decode(w, r, &in) {
 		return
 	}
-	items, err := a.store.Upload(r.Context(), in)
+	var items []bank.BatchItem
+	var err error
+	if standard {
+		items, err = a.store.UploadStandardAnswers(r.Context(), in)
+	} else {
+		items, err = a.store.Upload(r.Context(), in)
+	}
 	if err != nil {
 		a.handleError(w, r, err)
 		return
 	}
-	newQuestions, newContributions := 0, 0
+	newQuestions, newContributions, newStandardAnswers := 0, 0, 0
 	for _, item := range items {
 		if item.QuestionCreated {
 			newQuestions++
@@ -127,9 +143,12 @@ func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 		if item.ContributionCreated {
 			newContributions++
 		}
+		if item.StandardAnswerCreated {
+			newStandardAnswers++
+		}
 	}
-	a.log.InfoContext(r.Context(), "题库批量上传完成", "component", "question", "request_id", requestID(r), "course_id", in.CourseID, "received", len(items), "new_questions", newQuestions, "new_contributions", newContributions)
-	writeJSON(w, 200, map[string]any{"data": items, "received": len(items), "new_questions": newQuestions, "new_contributions": newContributions})
+	a.log.InfoContext(r.Context(), "题库批量上传完成", "component", "question", "request_id", requestID(r), "course_id", in.CourseID, "standard", standard, "received", len(items), "new_questions", newQuestions, "new_contributions", newContributions, "new_standard_answers", newStandardAnswers)
+	writeJSON(w, 200, map[string]any{"data": items, "received": len(items), "new_questions": newQuestions, "new_contributions": newContributions, "new_standard_answers": newStandardAnswers})
 }
 
 func (a *API) search(w http.ResponseWriter, r *http.Request) {
@@ -198,7 +217,7 @@ func (a *API) listQuestions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	questions := []model.Question{}
-	if err := db.Preload("Contributions", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).Order("id DESC").Offset((page - 1) * size).Limit(size).Find(&questions).Error; err != nil {
+	if err := db.Preload("StandardAnswer").Preload("Contributions", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).Order("id DESC").Offset((page - 1) * size).Limit(size).Find(&questions).Error; err != nil {
 		a.handleError(w, r, err)
 		return
 	}
@@ -267,6 +286,9 @@ func (a *API) decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 func (a *API) handleError(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *bank.ValidationError
 	switch {
+	case errors.Is(err, bank.ErrStandardAnswerConflict):
+		a.log.WarnContext(r.Context(), "标准答案冲突，拒绝覆盖", "component", "standard_answer", "request_id", requestID(r), "reason", err.Error())
+		a.fail(w, r, 409, "standard_answer_conflict", err.Error())
 	case errors.As(err, &validation):
 		a.log.WarnContext(r.Context(), "请求参数校验失败", "component", "validation", "request_id", requestID(r), "reason", validation.Message)
 		a.fail(w, r, 400, "validation_error", validation.Message)

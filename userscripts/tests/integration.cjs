@@ -6,6 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { JSDOM } = require('jsdom');
+const core = require('../chaoxing-questionbank.user.js');
 
 const root = path.resolve(__dirname, '../..');
 const binary = path.join(root, 'bin/questionbank');
@@ -18,7 +19,7 @@ async function waitFor(condition, label, timeout = 10000) {
 }
 function page(name, baseURL, token, prepare = () => {}) {
   const dom = new JSDOM(fs.readFileSync(path.join(__dirname, 'fixtures', `${name}.html`), 'utf8'), {
-    url: 'https://mooc.private.example/mooc2/work/dowork?courseid=go-101&enc=PRIVATE', runScripts: 'outside-only',
+    url: `https://mooc.private.example${name === 'record-detail' ? '/mooc-ans/work/record-detail' : '/mooc2/work/dowork'}?courseid=go-101&enc=PRIVATE`, runScripts: 'outside-only',
   });
   const window = dom.window;
   prepare(window.document);
@@ -74,6 +75,7 @@ function page(name, baseURL, token, prepare = () => {}) {
     const body = await install.text();
     assert(body.startsWith('// ==UserScript==')); assert(!body.includes(token));
     assert.equal((await fetch(`${baseURL}/api/v1/courses`)).status, 401);
+    assert.equal((await (await fetch(`${baseURL}/healthz`)).json()).version, '0.2.4');
 
     const legacy = page('legacy', baseURL, token); pages.push(legacy);
     assert(legacy.status.includes('识别 2 题'));
@@ -83,6 +85,21 @@ function page(name, baseURL, token, prepare = () => {}) {
     legacy.click('上传采集');
     await waitFor(() => legacy.status.includes('上传完成'), 'duplicate upload');
     assert(legacy.status.includes('新增题目 0'), legacy.status);
+
+    // A standard answer must win over conflicting ordinary submissions.
+    const authenticated = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    const registeredCourses = await (await fetch(`${baseURL}/api/v1/courses`, { headers: authenticated })).json();
+    const existingID = registeredCourses.data[0].id;
+    const seed = core.payload(core.scan(legacy.window.document).questions[0]);
+    const standardSeed = {
+      course_id: existingID,
+      contributor: { source_url: 'https://mooc.private.example/mooc-ans/work/record-detail' },
+      questions: [seed],
+    };
+    assert.equal((await fetch(`${baseURL}/api/v1/questions/standard-answers/batch`, { method: 'POST', headers: authenticated, body: JSON.stringify(standardSeed) })).status, 200);
+    assert.equal((await fetch(`${baseURL}/api/v1/questions/batch`, { method: 'POST', headers: authenticated, body: JSON.stringify({
+      ...standardSeed, contributor: { username: '不同答案', source_url: 'https://course.example/work' }, questions: [{ ...seed, correct_answers: ['B'] }],
+    }) })).status, 200);
 
     const modern = page('modern', baseURL, token); pages.push(modern);
     modern.click('查询并填写');
@@ -146,6 +163,8 @@ function page(name, baseURL, token, prepare = () => {}) {
     queryDocument.getElementById('token').value = token;
     queryDocument.getElementById('login-form').dispatchEvent(new query.window.Event('submit', { bubbles: true, cancelable: true }));
     await waitFor(() => queryDocument.querySelectorAll('.question-card').length === 5, 'query UI');
+    const standardCard = [...queryDocument.querySelectorAll('.question-card')].find(node => node.textContent.includes('标准答案 · 只读'));
+    assert(standardCard); assert.equal(standardCard.querySelector('.manual-answer'), null);
     const card = [...queryDocument.querySelectorAll('.question-card')].find(node => node.querySelector('.question-id').textContent === `#${manualID}`);
     card.querySelector('.manual-answer > button').click();
     const form = card.querySelector('.manual-answer-form');
@@ -161,12 +180,25 @@ function page(name, baseURL, token, prepare = () => {}) {
     await waitFor(() => queryDocument.querySelectorAll('.question-card').length === 3, 'judgement filter');
     assert([...queryDocument.querySelectorAll('.question-card')].every(node => node.textContent.includes('判断题')));
 
+    const review = page('record-detail', baseURL, token); pages.push(review);
+    assert(review.status.includes('识别 20 题'), review.status);
+    review.click('上传标准答案');
+    await waitFor(() => review.status.includes('标准答案上传完成'), 'record detail standard upload');
+    assert(review.status.includes('新增标准答案 20'), review.status);
+    review.click('上传标准答案');
+    await waitFor(() => review.status.includes('标准答案上传完成'), 'record detail duplicate standard upload');
+    assert(review.status.includes('新增标准答案 0'), review.status);
+    const standardList = await (await fetch(`${baseURL}/api/v1/questions?course_id=${courseID}&type=judgement`, { headers })).json();
+    const reviewedJudgements = standardList.data.filter(question => question.standard_answer);
+    assert.equal(reviewedJudgements.length, 10);
+    assert(reviewedJudgements.every(question => question.standard_answer.contributors[0].username === '匿名用户'));
+
     const wrong = page('modern', baseURL, 'invalid-test-token'); pages.push(wrong);
     wrong.click('查询答案');
     await waitFor(() => wrong.status.includes('Token 无效'), '401 handling');
     assert(wrong.window.document.querySelectorAll('[aria-checked="true"]').length === 0);
     assert(!output.includes(token));
-    console.log('Integration passed: authenticated upload/dedup, reordered single/multiple/judgement filling, manual answer save with attribution, judgement filtering and 401 handling; isolated SQLite.');
+    console.log('Integration passed: authenticated uploads, standard answer priority over conflicts and read-only query UI, 20-question record-detail upload/dedup with anonymous attribution, reordered filling, manual answers and 401 handling; isolated SQLite.');
   } finally {
     pages.forEach(item => item.dom.window.close());
     if (server.exitCode === null) server.kill('SIGTERM');

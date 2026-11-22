@@ -56,7 +56,7 @@ func Open(c config.Database, log *slog.Logger) (*gorm.DB, error) {
 		pool.Close()
 		return nil, err
 	}
-	if err := db.WithContext(ctx).AutoMigrate(&model.Course{}, &model.Question{}, &model.Contribution{}); err != nil {
+	if err := db.WithContext(ctx).AutoMigrate(&model.Course{}, &model.Question{}, &model.Contribution{}, &model.StandardAnswer{}); err != nil {
 		pool.Close()
 		return nil, err
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"onlinecourse/internal/bank"
+	"onlinecourse/internal/buildinfo"
 	"onlinecourse/internal/config"
 	"onlinecourse/internal/database"
 	"onlinecourse/internal/httpapi"
@@ -57,7 +58,7 @@ func run() int {
 	}
 	serverErrors := make(chan error, 1)
 	go func() { serverErrors <- srv.Serve(listener) }()
-	log.Info("题库服务启动", "component", "server", "address", listener.Addr().String(), "driver", cfg.Database.Driver, "auth_enabled", cfg.Server.APIKey != "")
+	log.Info("题库服务启动", "component", "server", "version", buildinfo.Version, "address", listener.Addr().String(), "driver", cfg.Database.Driver, "auth_enabled", cfg.Server.APIKey != "")
 	select {
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {

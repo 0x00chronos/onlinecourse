@@ -1,6 +1,6 @@
 # 网课题库 · 服务端与查询页面
 
-Go HTTP API、内置 Web 查询页面和超星 MOOC 油猴脚本。支持采集单选、多选和判断题及页面可见正确答案，查询私有题库并填写答案。查询页面展示课程、题库、参考答案及贡献来源，并支持手动设置答案。
+当前版本 **0.2.4**。Go HTTP API、内置 Web 查询页面和超星 MOOC 油猴脚本。支持单选、多选和判断题，标准答案独立保存且只读；查询与填写优先使用标准答案，没有标准答案时使用普通贡献答案。
 
 超星脚本安装地址：启动服务后访问 [安装脚本](http://127.0.0.1:8080/userscripts/chaoxing-questionbank.user.js)。私有平台配置、适配方式和验证步骤见 [userscripts/README.md](userscripts/README.md)。
 
@@ -17,7 +17,7 @@ go run ./cmd/server -config config.yaml
 
 ```sh
 curl http://127.0.0.1:8080/healthz
-# {"status":"ok"}
+# {"status":"ok","version":"0.2.4"}
 
 go test ./...
 go test -race ./...
@@ -50,7 +50,7 @@ openssl rand -hex 32
 
 ```sh
 docker login ghcr.io -u 0x00chronos
-export IMAGE=ghcr.io/0x00chronos/onlinecourse:latest
+export IMAGE=ghcr.io/0x00chronos/onlinecourse:0.2.4
 docker compose pull
 docker compose up -d --no-build --wait
 docker compose ps
@@ -77,7 +77,7 @@ docker build -t onlinecourse:local .
 bash scripts/docker-smoke.sh onlinecourse:local
 ```
 
-若当前终端已设置 `IMAGE`，本地构建前先执行 `unset IMAGE`。本地测试使用独立的临时容器和数据卷，不改动现有题库。
+若当前终端已设置 `IMAGE`，本地构建前先执行 `unset IMAGE`。本地测试使用独立的临时容器和数据卷，不改动现有题库。容器测试脚本需要宿主机安装 Python 3。
 
 ### GitHub Actions 构建与发布
 
@@ -93,8 +93,8 @@ bash scripts/docker-smoke.sh onlinecourse:local
 | Actions 页面手动运行 | 执行测试；在 `main` 或 `v*` 标签上运行时发布 | 与对应分支/标签一致 |
 
 ```sh
-git tag v1.0.0
-git push origin v1.0.0
+git tag v0.2.4
+git push origin v0.2.4
 ```
 
 `latest` 跟随主分支；版本部署建议指定完整版本或 SHA 标签。发布使用 GitHub 自动提供的 `GITHUB_TOKEN`，仅发布任务授予 `packages: write`，无需额外保存 Docker 密码。首次发布的 GHCR 包默认为私有；不要在包设置中将其改为公开。仓库和镜像的权限行为见 [GitHub Container Registry 文档](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)，双架构构建方式见 [Docker 官方文档](https://docs.docker.com/build/ci/github-actions/multi-platform/)。
@@ -117,7 +117,7 @@ Authorization: Bearer <server.api_key 的值>
 - 按题干关键字和单选/多选/判断题筛选题目、题目分页。
 - 显示全部选项、参考答案、未收录答案和答案冲突状态。
 - 显示答案对应的贡献者鸣谢，展开贡献记录并查看来源链接。
-- 每道题可点击“设置答案”，选择正确选项并填写贡献者署名后保存。单选和判断题选择一项，多选题选择多项。保存会新增一条贡献记录，出现不同答案时显示冲突供核对。写入请求同样携带 Token，来源链接记录为题库页面及题目 ID。
+- 有标准答案的题目显示“标准答案 · 只读”，不提供修改入口。没有标准答案的题目可点击“设置答案”，默认署名“匿名用户”，保存为普通贡献；普通贡献不能覆盖标准答案。
 - 支持手机窄屏、加载状态、空数据提示、错误提示和手动刷新。
 
 页面使用 [Fetch](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch) 自动发送 Bearer Token。登录成功后将 Token 保存到本机 `localStorage`，刷新页面或重新打开浏览器时自动恢复登录。旧版标签页的 `sessionStorage` Token 会自动迁移。退出或收到 401 时清除缓存和页面数据，临时网络故障时保留缓存供重试。浏览器限制本地存储时会尝试标签页存储，两者都禁止时本次登录保留在内存中。
@@ -132,6 +132,7 @@ Authorization: Bearer <server.api_key 的值>
 erDiagram
     courses ||--o{ questions : contains
     questions ||--o{ contributions : receives
+    questions ||--o| standard_answers : has
     courses {
         uint64 id PK
         string identity UK
@@ -161,11 +162,20 @@ erDiagram
         text answer_json
         datetime created_at
     }
+    standard_answers {
+        uint64 id PK
+        uint64 question_id FK,UK
+        text answer_json
+        string username
+        text source_url
+        datetime created_at
+    }
 ```
 
 - **课程表 `courses`**：平台、平台课程 ID、课程名称。优先按“平台 + external_id”去重；未提供平台课程 ID 时按“平台 + 名称”去重。建议脚本始终传稳定的 `external_id`。重复登记返回已有课程，不覆盖名称；首次按名称创建、以后改用 ID 创建会视为不同课程。
 - **题库表 `questions`**：课程、题型、题干、选项。唯一键为 `(course_id, fingerprint)`。指纹包含题型、规范化题干、排序后的选项文本，因此选项换序或字母改变仍能匹配；不同课程不会混用答案。
 - **贡献表 `contributions`**：上传用户名、来源页面 URL、答案集合、上传时间。答案保存为选项文本，查询时映射为当前页面的选项 key。无答案时也保存上传来源，后续可补充答案。
+- **标准答案表 `standard_answers`**：每题最多一条，保存批阅页正确答案及首次上传来源/署名。首次写入后不提供修改或删除接口；同答案重复上传去重，不同答案返回 409 并回滚整批。升级启动时自动增加此表，原有贡献不自动提升为标准答案。
 
 数据库中的 JSON 使用通用 TEXT 字段，避免业务逻辑依赖某个数据库的 JSON 查询语法。外键约束防止孤立题目和贡献记录。SQLite 启用 WAL、外键、5 秒 busy timeout，连接池限制为单连接以串行化当前进程的数据库操作。
 
@@ -179,8 +189,9 @@ erDiagram
 | POST | `/api/v1/courses` | 幂等登记课程；新建 201，已存在 200 |
 | GET | `/api/v1/courses` | 课程列表，支持 `platform`、名称关键字 `q`、分页 |
 | POST | `/api/v1/questions/batch` | 原子批量上传题目、可选答案及贡献者 |
+| POST | `/api/v1/questions/standard-answers/batch` | 原子导入批阅详情页的标准答案，不允许覆盖 |
 | GET | `/api/v1/questions` | 题库列表，支持 `course_id`、`type`、题干关键字 `q`、分页 |
-| GET | `/api/v1/questions/{id}` | 题目详情、全部候选答案和来源 |
+| GET | `/api/v1/questions/{id}` | 题目详情、优先采用的答案和来源 |
 | POST | `/api/v1/questions/search` | 按课程、题型、题干和选项精确匹配，返回当前页面选项 key |
 
 分页：`page=1&page_size=20`，页码最多 10000，每页最多 100。列表返回 `data`、`total`、`page`、`page_size`；关键字 `q` 最多 500 字，执行文字包含查询，`%` 和 `_` 按普通字符处理。
@@ -259,6 +270,16 @@ curl -X POST http://127.0.0.1:8080/api/v1/questions/batch \
 
 上面响应只演示上传一题的情况。同题、同用户名、同来源 URL、同答案集合重复上传不会重复写入；同题的新来源或新答案保留为新的贡献记录。原来无答案的题目再上传答案，会复用题目并追加贡献。
 
+### 标准答案导入（0.2.4）
+
+`POST /api/v1/questions/standard-answers/batch` 沿用普通批量上传的 JSON 结构与 Token。`contributor.source_url` 的路径必须为 `/mooc-ans/work/record-detail`（可带参数或结尾 `/`），每题必须包含非空 `correct_answers`。`contributor.username` 留空默认使用“匿名用户”。
+
+成功响应新增 `new_standard_answers` 计数，逐题返回 `standard_answer_created`。重复提交同一标准答案返回 200 且新增数为 0；不同标准答案返回 `409 / standard_answer_conflict`，包含批内题号，整批不写入。普通上传不能修改标准答案；对标准答案的 PUT/PATCH/DELETE 没有开放路由。
+
+查询、详情、列表统一返回 `answer_source`（`standard` / `contribution` / `none`）。存在标准答案时，`standard_answer` 为映射到当前选项 key 的答案，`answer_candidates` 只包含此标准答案，`has_answer=true`、`conflict=false`。普通贡献仍保留在数据库和题目来源记录中；没有标准答案时沿用原有候选与冲突规则。
+
+标准导入由已获 Token 的采集端提供平台可见答案和来源 URL，服务端校验来源路径和数据，不使用平台登录态再次抓取页面。来源路径和署名不是平台签名或身份凭证。
+
 ### 3. 搜索并获取当前页面的答案编号
 
 ```sh
@@ -304,7 +325,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/questions/search \
 
 - 未匹配：`{"match":"none","data":null}`，HTTP 200。
 - 题目有记录但没有答案：`match="exact"`，`has_answer=false`，`answer_candidates=[]`，题目级 `contributors` 仍记录来源。
-- 不同答案均保留，`conflict=true`。每个候选包含自己的 `contributors`，脚本可显示“感谢 小明 提供答案”。
+- 没有标准答案时，不同贡献答案均保留，`conflict=true`。每个候选包含自己的 `contributors`，脚本可显示“感谢 小明 提供答案”；存在标准答案时以标准答案为准。
 - `support_count` 是该候选的不同用户名数；同用户不同来源页不重复计数。按支持数降序返回，**不代表已验证正确**。建议未来脚本仅在 `match=exact && has_answer && !conflict` 时使用答案，其余情况由用户判断。
 - 用户名由脚本自报，当前没有用户注册、身份认证或人工审核。API Key 仅限制接口访问，不能证明贡献者身份。页面展示用户名、题干和选项时使用 `textContent`，不要将接口文本直接拼接到 `innerHTML`。
 
@@ -322,7 +343,7 @@ curl -H 'Authorization: Bearer local-dev-token-change-me' 'http://127.0.0.1:8080
 {"error":{"code":"validation_error","message":"单选题和判断题最多一个正确答案","request_id":"..."}}
 ```
 
-常见状态：400 参数/JSON 错误，401 Token 错误，403 Origin 不允许，404 课程/题目/接口不存在，413 请求体过大（默认 2 MiB），415 Content-Type 错误，500 服务端错误，503 健康检查数据库不可用，504 数据库处理超时。
+常见状态：400 参数/JSON 错误，401 Token 错误，403 Origin 不允许，404 课程/题目/接口不存在，409 标准答案冲突，413 请求体过大（默认 2 MiB），415 Content-Type 错误，500 服务端错误，503 健康检查数据库不可用，504 数据库处理超时。
 
 ## 配置多数据库
 

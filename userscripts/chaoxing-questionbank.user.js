@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         超星 MOOC · 私有题库采集与填写
 // @namespace    onlinecourse.local
-// @version      0.2.3
+// @version      0.2.4
 // @description  单选/多选/判断题采集、可见正确答案上传、私有题库查询与填写，保留贡献者鸣谢。
 // @match        *://*.chaoxing.com/*
 // @match        *://*/mycourse/*
@@ -27,7 +27,7 @@
 // https://github.com/ltxhhz/getChaoXingTopic/blob/master/export2.js
 (() => {
   "use strict";
-  const VERSION = "0.2.3";
+  const VERSION = "0.2.4";
   const TYPE_NAMES = { single: "单选", multiple: "多选", judgement: "判断" };
   const HOST_ID = "onlinecourse-chaoxing-panel";
   const STORAGE_KEY = "onlinecourse-chaoxing-v1";
@@ -43,6 +43,12 @@
   const TYPE_SELECTOR = "input[id^='answertype'],input[name^='answertype'],input[name^='type']:not([name='type']),[data-question-type]";
   const PRIVATE_SOURCE_KEYS = new Set(["courseid", "clazzid", "classid", "workid", "knowledgeid", "jobid", "id", "examid", "paperid"]);
   const normalize = (value) => String(value ?? "").normalize("NFC").replace(/\s+/gu, " ").trim();
+  function isRecordDetail(value) {
+    try {
+      const url = new URL(value);
+      return ["http:", "https:"].includes(url.protocol) && /^\/mooc-ans\/work\/record-detail\/?$/u.test(url.pathname);
+    } catch { return false; }
+  }
   function judgementText(value) {
     const label = normalize(value).toLowerCase().replace(/\ufe0f/gu, "")
       .replace(/^[a-z](?:[.．、:：)）]\s*|\s+)/u, "");
@@ -157,6 +163,19 @@
       if (["3", "judgement", "judgment", "判断题"].includes(value)) return "judgement";
       if (value !== "") return null;
     }
+    // Record detail pages group read-only questions under sibling type headings.
+    if (isRecordDetail(root.ownerDocument.URL)) {
+      for (let current = root; current?.parentElement; current = current.parentElement) {
+        for (let sibling = current.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+          if (!sibling.matches(".Cy_TItle1")) continue;
+          const section = normalize(text(sibling));
+          if (/判断题/u.test(section)) return "judgement";
+          if (/(?:多选|多项选择)题/u.test(section)) return "multiple";
+          if (/(?:单选|单项选择)题/u.test(section)) return "single";
+          return null;
+        }
+      }
+    }
     const heading = normalize(text(first(root, [".Zy_TItle", ".newZy_TItle", "h3", ".question-title"])));
     if (/(?:填空|简答|论述|连线|阅读理解)题/u.test(heading)) return null;
     if (/判断题/u.test(heading)) return "judgement";
@@ -216,15 +235,16 @@
       }
       return [];
     })();
-    if (rows.length < 2 || rows.length > 26) fail("选项数量不在 2–26 范围");
-    if (type === "judgement" && rows.length !== 2) fail("判断题必须包含两个选项");
+    const readOnlyJudgement = type === "judgement" && rows.length === 0 && isRecordDetail(root.ownerDocument.URL);
+    if (!readOnlyJudgement && (rows.length < 2 || rows.length > 26)) fail("选项数量不在 2–26 范围");
+    if (type === "judgement" && !readOnlyJudgement && rows.length !== 2) fail("判断题必须包含两个选项");
     const optionNodes = rows.map((row) => first(row, selectorList(custom, "optionText")) || row);
     if ([stemNode, ...rows].some((node) => node.matches(".font-cxsecret") || node.querySelector(".font-cxsecret,img,svg,canvas,math,.katex,.MathJax"))) fail("题干/选项含图片、公式或 font-cxsecret 字体，当前版本跳过");
     const stem = cleanStem(text(stemNode));
     if (!stem || [...stem].length > 10000) fail("题干为空或超过 10000 字");
-    const options = rows.map((row, index) => {
+    const options = readOnlyJudgement ? ["正确", "错误"].map((value, index) => ({ key: String.fromCharCode(65 + index), text: value, row: root, input: null, target: stemNode, readOnly: true })) : rows.map((row, index) => {
       const input = row.querySelector("input[type='radio'],input[type='checkbox']");
-      const label = normalize(row.querySelector(".before,.option-key")?.textContent);
+      const label = normalize(row.querySelector(".before,.option-key,:scope > i.fl")?.textContent).match(/^([A-Z])(?:[.．、:：)）]|\s|$)/iu)?.[1] || "";
       const explicit = normalize(row.getAttribute("data-option-key") || input?.value || "");
       const key = /^[A-Z]$/iu.test(label) ? label.toUpperCase() : /^[A-Z]$/iu.test(explicit) ? explicit.toUpperCase() : String.fromCharCode(65 + index);
       let content = normalize(text(optionNodes[index]).replace(new RegExp(`^\\s*${key}[.．、:：)）]\\s*`, "u"), ""));
@@ -250,6 +270,14 @@
   }
   function payload(question) {
     return { type: question.type, stem: question.stem, options: question.options.map(({ key, text: value }) => ({ key, text: value })), correct_answers: [...question.correct_answers] };
+  }
+  function standardQuestions(questions) {
+    return questions.filter((question) => isRecordDetail(question.doc.URL)).map((question) => ({
+      ...question,
+      // Standard uploads use only known platform answer regions. A custom
+      // selector for ordinary collection cannot promote "my answer" to standard.
+      correct_answers: correctAnswers(question.root, question.options, question.type, {}),
+    })).filter((question) => question.correct_answers.length);
   }
   function signature(question) { const value = payload(question); delete value.correct_answers; return JSON.stringify(value); }
   function scan(rootDocument, custom = {}) {
@@ -280,8 +308,9 @@
   }
   function validatedCandidate(question, result) {
     if (result.match !== "exact" || !result.data?.has_answer) fail("题库未命中或暂无答案");
-    if (result.data.conflict || result.data.answer_candidates?.length !== 1) fail("题库答案存在冲突，跳过填写");
-    const candidate = result.data.answer_candidates[0];
+    const standard = result.data.standard_answer;
+    if (!standard && (result.data.conflict || result.data.answer_candidates?.length !== 1)) fail("题库答案存在冲突，跳过填写");
+    const candidate = standard || result.data.answer_candidates[0];
     const keys = candidate.answer_keys;
     if (!Array.isArray(keys) || !keys.length || new Set(keys).size !== keys.length || (question.type !== "multiple" && keys.length !== 1)) fail("题库返回的答案编号不合法");
     if (result.data.type !== question.type || normalize(result.data.stem) !== question.stem) fail("题库返回的题型或题干不一致");
@@ -295,6 +324,7 @@
   }
   async function fillQuestion(question, result, { overwrite = false, custom = {}, delay = 100 } = {}) {
     const candidate = validatedCandidate(question, result);
+    if (isRecordDetail(question.doc.URL)) fail("批阅记录为只读页面，请在作答页面填写");
     if (!question.root.isConnected) fail("题目节点已被替换，请重新扫描");
     const current = extractQuestion(question.root, custom);
     if (signature(current) !== signature(question)) fail("页面题目已变化，请重新扫描");
@@ -416,7 +446,7 @@
     return result;
   }
 
-  const core = { VERSION, SELECTORS, normalize, cleanStem, sourceURL, detectContext, parseChoiceAnswer, extractQuestion, scan, selected, payload, validatedCandidate, fillQuestion, validateSelectors, connection, request, batches };
+  const core = { VERSION, SELECTORS, normalize, isRecordDetail, cleanStem, sourceURL, detectContext, parseChoiceAnswer, extractQuestion, scan, standardQuestions, selected, payload, validatedCandidate, fillQuestion, validateSelectors, connection, request, batches };
   if (typeof module === "object" && module.exports) { module.exports = core; return; }
 
   // The UI and extension storage stay in the userscript sandbox.
@@ -460,7 +490,7 @@
       header{background:#143d37;color:#fff;display:flex;justify-content:space-between;align-items:center;padding:11px 13px;gap:10px}header strong{font-size:13px}header span{font-size:9px;color:#a3c4b6;margin-left:6px}header button{padding:1px 8px;background:#ffffff12;color:white;border:1px solid #ffffff25}
       .body{padding:12px;max-height:min(760px,calc(100vh - 90px));overflow:auto}p{margin:0 0 8px}.status{background:#edf6f1;border-radius:6px;padding:9px 10px;overflow-wrap:anywhere}.error{color:#b04435}.warn{color:#9e6d22}.success{color:#217450}
       details{border:1px solid #e0e8e2;border-radius:6px;margin:10px 0}summary{cursor:pointer;padding:8px 10px;color:#6a8474}.fields{padding:0 10px 10px;display:grid;gap:8px}label{display:grid;gap:3px;font-size:11px;color:#71897b}.check{display:flex;align-items:center}.hint{font-size:10px;color:#91a095}.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-      .actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:10px 0}.utility{display:flex;justify-content:space-between;gap:8px;align-items:center;margin:8px 0}a{color:#13796e;text-decoration:underline;text-underline-offset:2px}.stop{border-color:#e5c9b6;color:#ad6642}.list{max-height:230px;overflow:auto}.question{border:1px solid #e0e8e3;border-radius:6px;padding:8px 9px;margin:7px 0}.question strong{font-size:11px;display:block;overflow-wrap:anywhere}.question p{margin:4px 0 0;font-size:10px;overflow-wrap:anywhere}.question .preview{color:#8a9d90}.logs{font:10px/1.7 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:145px;overflow:auto;padding:8px;margin:0;color:#788f80}.foot{font-size:9px;color:#95a69b;margin-top:9px}.collapsed{display:none}
+      .contributor{margin:10px 0}.actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:10px 0}.actions .standard{grid-column:1/-1}.utility{display:flex;justify-content:space-between;gap:8px;align-items:center;margin:8px 0}a{color:#13796e;text-decoration:underline;text-underline-offset:2px}.stop{border-color:#e5c9b6;color:#ad6642}.list{max-height:230px;overflow:auto}.question{border:1px solid #e0e8e3;border-radius:6px;padding:8px 9px;margin:7px 0}.question strong{font-size:11px;display:block;overflow-wrap:anywhere}.question p{margin:4px 0 0;font-size:10px;overflow-wrap:anywhere}.question .preview{color:#8a9d90}.logs{font:10px/1.7 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:145px;overflow:auto;padding:8px;margin:0;color:#788f80}.foot{font-size:9px;color:#95a69b;margin-top:9px}.collapsed{display:none}
     `);
     const panel = el("section", undefined, "panel");
     panel.setAttribute("aria-label", "超星私有题库助手");
@@ -491,7 +521,11 @@
     field("platform", "平台标识（采集页与填写页保持一致）", site.platform || `超星MOOC@${origin}`);
     field("courseName", "课程名称", courseOverride.name || detected.courseName);
     field("externalID", "平台课程 ID", courseOverride.externalID || detected.externalID);
-    field("username", "贡献用户名（优先自动识别，可手动修改）", site.username || detected.username);
+    const contributor = el("label", "贡献者", "contributor");
+    inputs.username = el("input"); inputs.username.type = "text"; inputs.username.autocomplete = "off";
+    inputs.username.maxLength = 100; inputs.username.value = site.username || "匿名用户";
+    inputs.username.placeholder = "匿名用户";
+    contributor.append(inputs.username);
     field("interval", "题目间隔（毫秒，0–5000）", stored.interval ?? 400, "number");
     inputs.interval.min = "0"; inputs.interval.max = "5000";
     const overwriteLabel = el("label", undefined, "check");
@@ -510,6 +544,8 @@
       const button = el("button", label, key === "fill" ? "primary" : ""); button.type = "button";
       actions.append(button); buttons[key] = button;
     }
+    buttons.standard = el("button", "上传标准答案", "standard"); buttons.standard.type = "button";
+    buttons.standard.hidden = true; actions.append(buttons.standard);
     const utility = el("div", undefined, "utility");
     const stop = el("button", "停止", "stop"); stop.type = "button"; stop.disabled = true;
     const diagnostics = el("button", "复制诊断"); diagnostics.type = "button";
@@ -519,7 +555,7 @@
     const list = el("div", undefined, "list");
     const logDetails = el("details"); logDetails.append(el("summary", "操作日志"));
     const logs = el("pre", "", "logs"); logDetails.append(logs);
-    body.append(status, settings, actions, utility, list, logDetails, el("p", "支持当前已加载的单选、多选和判断题，填写结果可在题目预览中核对。", "foot"));
+    body.append(status, settings, contributor, actions, utility, list, logDetails, el("p", "支持单选、多选和判断题；标准答案优先，批阅记录页可上传标准答案。", "foot"));
     panel.append(header, body); shadow.append(style, panel);
 
     function log(component, message, level = "info") {
@@ -529,12 +565,15 @@
     }
     function message(value, level = "") { status.textContent = value; status.className = `status ${level}`; }
     function mark(question, value, level = "") {
-      const node = resultRows.get(question);
+      const node = resultRows.get(question.root);
       if (node) { node.textContent = value; node.className = level; }
     }
     function busyState(value) {
       busy = value; stop.disabled = !value; save.disabled = value;
       for (const button of Object.values(buttons)) button.disabled = value;
+      buttons.standard.disabled = value || !standardQuestions(snapshot.questions).length;
+      buttons.fill.disabled = value || isRecordDetail(doc.URL);
+      inputs.username.disabled = value;
       diagnostics.disabled = value;
     }
     function readSettings() {
@@ -564,15 +603,20 @@
       input.addEventListener("input", cacheConnection);
       input.addEventListener("change", cacheConnection);
     }
-    function metadata(needsUsername) {
-      const value = { platform: normalize(inputs.platform.value), external_id: normalize(inputs.externalID.value), name: normalize(inputs.courseName.value), username: normalize(inputs.username.value) };
+    function metadata() {
+      const value = { platform: normalize(inputs.platform.value), external_id: normalize(inputs.externalID.value), name: normalize(inputs.courseName.value), username: normalize(inputs.username.value) || "匿名用户" };
       if (!value.platform || !value.name || !value.external_id) fail("请先补全平台标识、课程名称和平台课程 ID");
-      if (needsUsername && !value.username) fail("请先填写贡献用户名");
       if ([...value.platform].length > 100 || [...value.external_id].length > 200 || [...value.name].length > 300 || [...value.username].length > 100) fail("课程或用户名字段超过后端长度限制");
       return value;
     }
-    for (const key of ["courseName", "externalID", "username"]) {
-      const hasOverride = key === "username" ? site.username : courseOverride[key === "courseName" ? "name" : "externalID"];
+    inputs.username.addEventListener("input", () => {
+      const username = normalize(inputs.username.value) || "匿名用户";
+      const latest = GM_getValue(STORAGE_KEY, {}) || {};
+      const sites = { ...(latest.sites || {}), [origin]: { ...(latest.sites?.[origin] || {}), username } };
+      GM_setValue(STORAGE_KEY, { ...latest, sites }); stored.sites = sites;
+    });
+    for (const key of ["courseName", "externalID"]) {
+      const hasOverride = courseOverride[key === "courseName" ? "name" : "externalID"];
       if (hasOverride) inputs[key].dataset.dirty = "true";
       inputs[key].addEventListener("input", () => { inputs[key].dataset.dirty = "true"; });
     }
@@ -580,7 +624,7 @@
       const custom = validateSelectors(selectorInput.value, doc);
       snapshot = scan(doc, custom);
       const context = snapshot.questions[0]?.context || detectContext(doc, documents(doc).found, custom);
-      for (const [key, value] of [["courseName", context.courseName], ["externalID", context.externalID], ["username", context.username]]) {
+      for (const [key, value] of [["courseName", context.courseName], ["externalID", context.externalID]]) {
         if (value && !inputs[key].dataset.dirty) inputs[key].value = value;
       }
       list.replaceChildren(); resultRows.clear();
@@ -589,10 +633,13 @@
         row.append(el("strong", `${index + 1}. [${TYPE_NAMES[question.type]}] ${question.stem}`));
         row.append(el("p", question.options.map((option) => `${option.key}. ${option.text}`).join(" / "), "preview"));
         const result = el("p", question.correct_answers.length ? `页面可见正确答案：${question.correct_answers.join("、")}` : "已采集题目，未发现明确可见的正确答案", "preview");
-        row.append(result); resultRows.set(question, result); list.append(row);
+        row.append(result); resultRows.set(question.root, result); list.append(row);
       });
       for (const issue of snapshot.issues) log("适配", `${issue.index ? `第 ${issue.index} 个容器：` : ""}${issue.reason}`, "warn");
       const answered = snapshot.questions.filter((question) => question.correct_answers.length).length;
+      buttons.standard.hidden = !documents(doc).found.some((current) => isRecordDetail(current.URL));
+      buttons.standard.disabled = !standardQuestions(snapshot.questions).length;
+      buttons.fill.disabled = isRecordDetail(doc.URL);
       message(`识别 ${snapshot.questions.length} 题 · 可见正确答案 ${answered} 题 · 提示 ${snapshot.issues.length} 项`);
       log("扫描", `已扫描 ${snapshot.documents} 个文档，识别 ${snapshot.questions.length} 道单选/多选/判断题`);
       return snapshot.questions;
@@ -630,8 +677,12 @@
       try {
         const config = readSettings();
         cacheConnection();
-        const questions = refresh();
-        const meta = metadata(action === "upload");
+        let questions = refresh();
+        const meta = metadata();
+        if (action === "standard") {
+          questions = standardQuestions(questions);
+          if (!questions.length) fail("仅能上传批阅详情页明确展示的正确答案");
+        }
         if (!questions.length) fail("未识别到题目，请等待页面加载或调整高级选择器");
         const ids = new Set(questions.map((question) => question.context.externalID).filter(Boolean));
         if (ids.size > 1) fail("同一页面识别到不同课程的题目，请进入单独的作业/测验页面操作");
@@ -641,16 +692,18 @@
         const registered = await api("POST", "/courses", { platform: meta.platform, external_id: meta.external_id, name: meta.name });
         const courseID = registered.data?.id;
         if (!courseID) fail("后端未返回课程 ID");
-        if (action === "upload") {
-          let received = 0, newQuestions = 0, newContributions = 0;
+        if (action === "upload" || action === "standard") {
+          const standard = action === "standard";
+          let received = 0, newQuestions = 0, newContributions = 0, newStandardAnswers = 0;
           for (const batch of batches(questions, courseID, meta.username)) {
-            const result = await api("POST", "/questions/batch", batch);
+            const result = await api("POST", standard ? "/questions/standard-answers/batch" : "/questions/batch", batch);
             received += result.received; newQuestions += result.new_questions; newContributions += result.new_contributions;
+            newStandardAnswers += result.new_standard_answers || 0;
             message(`已上传 ${received}/${questions.length} 题…`);
-            log("上传", `本批 ${result.received} 题；新增题目 ${result.new_questions}，新增贡献 ${result.new_contributions}`);
+            log("上传", standard ? `本批 ${result.received} 题；新增标准答案 ${result.new_standard_answers || 0}` : `本批 ${result.received} 题；新增题目 ${result.new_questions}，新增贡献 ${result.new_contributions}`);
           }
-          questions.forEach((question) => mark(question, "已上传题目与页面可见正确答案（如有）", "success"));
-          message(`上传完成：${received} 题，新增题目 ${newQuestions}，新增贡献 ${newContributions}。`, "success");
+          questions.forEach((question) => mark(question, standard ? "已上传标准答案（只读）" : "已上传题目与页面可见正确答案（如有）", "success"));
+          message(standard ? `标准答案上传完成：${received} 题，新增标准答案 ${newStandardAnswers}。` : `上传完成：${received} 题，新增题目 ${newQuestions}，新增贡献 ${newContributions}。`, "success");
         } else {
           let matched = 0, filled = 0, skipped = 0;
           for (const [index, question] of questions.entries()) {
@@ -661,7 +714,7 @@
               const result = await api("POST", "/questions/search", { course_id: courseID, ...query });
               const candidate = validatedCandidate(question, result); matched++;
               const names = [...new Set((candidate.contributors || []).map((user) => user.username))].join("、");
-              const thanks = names ? ` · 感谢 ${names}` : "";
+              const thanks = `${result.data.standard_answer ? " · 标准答案" : ""}${names ? ` · 感谢 ${names}` : ""}`;
               if (signal.aborted) throw new DOMException("操作已停止", "AbortError");
               if (action === "fill") {
                 const outcome = await fillQuestion(question, result, { overwrite: config.overwrite, custom: config.selectors });
@@ -685,7 +738,7 @@
         if (error.status === 401) settings.open = true;
       } finally { busyState(false); controller = null; }
     }
-    for (const action of ["upload", "lookup", "fill"]) buttons[action].addEventListener("click", () => run(action));
+    for (const action of ["upload", "standard", "lookup", "fill"]) buttons[action].addEventListener("click", () => run(action));
     GM_registerMenuCommand("题库助手：显示 / 隐藏面板", () => { host.hidden = !host.hidden; });
     GM_registerMenuCommand("题库助手：重新扫描", () => { host.hidden = false; if (!busy) { try { refresh(); } catch (error) { message(error.message, "error"); } } });
     try { refresh(); } catch (error) { message(error.message, "error"); }

@@ -5,12 +5,122 @@ const path = require('node:path');
 const { JSDOM } = require('jsdom');
 const core = require('../chaoxing-questionbank.user.js');
 
-function fixture(name = 'legacy') {
+function fixture(name = 'legacy', url = 'https://mooc.private.example/mooc2/work/dowork?courseid=go-101&enc=SECRET&token=SECRET') {
   return new JSDOM(fs.readFileSync(path.join(__dirname, 'fixtures', `${name}.html`), 'utf8'), {
-    url: 'https://mooc.private.example/mooc2/work/dowork?courseid=go-101&enc=SECRET&token=SECRET',
+    url,
     runScripts: 'outside-only',
   });
 }
+
+test('record detail: parse 3 multiple, 7 single and 10 control-free judgements using section headings', async () => {
+  const dom = fixture('record-detail', 'https://mooc.private.example/mooc-ans/work/record-detail?courseId=go-101&enc=SECRET');
+  const result = core.scan(dom.window.document);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.questions.length, 20);
+  assert(result.questions.slice(0, 3).every(q => q.type === 'multiple'));
+  assert(result.questions.slice(3, 10).every(q => q.type === 'single'));
+  assert(result.questions.slice(10).every(q => q.type === 'judgement'));
+  assert.equal(result.questions[0].stem, '人工智能的三个学派?');
+  assert.deepEqual(result.questions[0].correct_answers, ['A', 'B', 'C']);
+  assert.deepEqual(result.questions[1].correct_answers, ['A', 'B', 'C', 'D']);
+  assert.equal(result.questions[5].stem, '决策面方程2x1+x2=2的法向量是?');
+  assert.deepEqual(result.questions[10].options.map(({ key, text }) => ({ key, text })), [{ key: 'A', text: '正确' }, { key: 'B', text: '错误' }]);
+  assert.deepEqual(result.questions.slice(10).map(q => q.correct_answers.join('')), ['A','B','B','A','A','A','B','B','B','A']);
+  assert.equal(core.standardQuestions(result.questions).length, 20);
+  assert(result.questions.every(q => !q.source_url.includes('SECRET')));
+  await assert.rejects(core.fillQuestion(result.questions[10], resultFor(result.questions[10], ['A'])), /只读/);
+  const list = dom.window.document.querySelector('ul.Zy_ulTop');
+  list.append(...[...list.children].reverse());
+  const reordered = core.scan(dom.window.document).questions[0];
+  assert.deepEqual(reordered.options.map(q => q.key), ['D','C','B','A']);
+  assert.deepEqual(reordered.correct_answers, ['C','B','A']);
+  reordered.root.querySelector('.Zy_TItle .clearfix > div').textContent = '判断题的下列说法有哪些正确？';
+  assert.equal(core.scan(dom.window.document).questions[0].type, 'multiple');
+  dom.window.close();
+});
+
+test('standard collection requires the exact record-detail path and visible platform correct answers', () => {
+  for (const url of ['https://mooc.example/mooc-ans/work/record-detail', 'https://mooc.example/mooc-ans/work/record-detail/?id=1']) assert(core.isRecordDetail(url));
+  for (const url of ['https://mooc.example/mooc-ans/work/record-detail-other', 'https://mooc.example/work?next=/mooc-ans/work/record-detail', 'not a url']) assert(!core.isRecordDetail(url));
+  const dom = fixture('record-detail', 'https://mooc.example/mooc-ans/work/record-detail');
+  const root = dom.window.document.querySelector('.TiMu');
+  const correct = root.querySelector('.Py_answer > span');
+  correct.hidden = true;
+  root.querySelector('.Py_answer > span:nth-child(2)').innerHTML = '我的答案：<b>D</b>';
+  const custom = { correctAnswer: '.Py_answer > span:nth-child(2) > b' };
+  const question = core.scan(dom.window.document, custom).questions[0];
+  assert.deepEqual(question.correct_answers, ['D']);
+  assert.deepEqual(core.standardQuestions([question]), []);
+  const regular = fixture();
+  assert.deepEqual(core.standardQuestions(core.scan(regular.window.document).questions), []);
+  regular.window.close();
+  dom.window.close();
+});
+
+test('standard candidate takes precedence over conflicting contribution answers for filling', async () => {
+  const dom = fixture();
+  const question = core.scan(dom.window.document).questions[0];
+  const standard = resultFor(question, ['A']).data.answer_candidates[0];
+  const result = resultFor(question, ['B']);
+  result.data.conflict = true;
+  result.data.standard_answer = standard;
+  assert.equal(core.validatedCandidate(question, result), standard);
+  await core.fillQuestion(question, result, { delay: 0 });
+  assert.deepEqual(question.options.map(core.selected), [true, false]);
+  dom.window.close();
+});
+
+test('panel keeps anonymous contributor beside actions and only enables standard uploads on record detail', async () => {
+  let saved = { baseURL: 'https://bank.example', token: 'TEST-TOKEN', interval: 0 };
+  function open(name, url) {
+    const dom = fixture(name, url);
+    const window = dom.window;
+    let shadow;
+    const attach = window.Element.prototype.attachShadow;
+    window.Element.prototype.attachShadow = function(options) { shadow = attach.call(this, options); return shadow; };
+    const calls = [];
+    window.GM_getValue = () => structuredClone(saved);
+    window.GM_setValue = (_, value) => { saved = structuredClone(value); };
+    window.GM_registerMenuCommand = () => {};
+    window.GM_setClipboard = () => {};
+    window.console.info = () => {};
+    window.GM_xmlhttpRequest = options => {
+      const payload = JSON.parse(options.data);
+      calls.push({ url: options.url, payload });
+      queueMicrotask(() => options.onload({ status: 200, responseText: JSON.stringify(options.url.endsWith('/courses') ? { data: { id: 1 } } : { received: payload.questions.length, new_questions: payload.questions.length, new_contributions: 0, new_standard_answers: payload.questions.length }) }));
+      return { abort() {} };
+    };
+    window.eval(fs.readFileSync(path.join(__dirname, '..', 'chaoxing-questionbank.user.js'), 'utf8'));
+    return { dom, window, shadow, calls, standard: [...shadow.querySelectorAll('button')].find(b => b.textContent === '上传标准答案') };
+  }
+  const regular = open('legacy');
+  assert(regular.standard.hidden);
+  assert.equal(regular.shadow.querySelector('.contributor input').value, '匿名用户');
+  assert.equal(regular.shadow.querySelector('.contributor').parentElement, regular.shadow.querySelector('.actions').parentElement);
+  assert.equal(regular.shadow.querySelector('.contributor input').closest('details'), null);
+  regular.standard.click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(regular.calls.length, 0);
+  regular.dom.window.close();
+  const review = open('record-detail', 'https://mooc.example/mooc-ans/work/record-detail?courseId=go-101');
+  assert.equal(review.standard.hidden, false);
+  assert.equal(review.standard.disabled, false);
+  assert([...review.shadow.querySelectorAll('button')].find(b => b.textContent === '查询并填写').disabled);
+  review.standard.click();
+  for (let i=0; i<100 && !review.shadow.querySelector('.status').textContent.includes('标准答案上传完成'); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert(review.shadow.querySelector('.status').textContent.includes('标准答案上传完成'));
+  assert.equal(review.calls.length, 2);
+  assert(review.calls[1].url.endsWith('/questions/standard-answers/batch'));
+  assert.equal(review.calls[1].payload.questions.length, 20);
+  assert.equal(review.calls[1].payload.contributor.username, '匿名用户');
+  const author = review.shadow.querySelector('.contributor input');
+  author.value = '自定义署名'; author.dispatchEvent(new review.window.Event('input'));
+  assert.equal(saved.sites['https://mooc.example'].username, '自定义署名');
+  review.dom.window.close();
+  const reopened = open('record-detail', 'https://mooc.example/mooc-ans/work/record-detail?courseId=go-101');
+  assert.equal(reopened.shadow.querySelector('.contributor input').value, '自定义署名');
+  reopened.dom.window.close();
+});
 function resultFor(question, keys) {
   return { match: 'exact', data: { type: question.type, stem: question.stem, has_answer: true, conflict: false,
     answer_candidates: [{ answer_keys: keys, answer_texts: keys.map(key => question.options.find(option => option.key === key).text), contributors: [{ username: '小明' }], support_count: 1 }] } };

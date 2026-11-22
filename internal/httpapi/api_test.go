@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -287,6 +288,7 @@ func TestMandatoryTokenForAllBusinessRoutes(t *testing.T) {
 		{"GET", "/api/v1"}, {"GET", "/api/v1/courses"}, {"POST", "/api/v1/courses"},
 		{"GET", "/api/v1/questions"}, {"GET", "/api/v1/questions/1"},
 		{"POST", "/api/v1/questions/batch"}, {"POST", "/api/v1/questions/search"},
+		{"POST", "/api/v1/questions/standard-answers/batch"},
 	} {
 		for _, authorization := range []string{"", "Bearer wrong-token", "Basic " + testToken} {
 			w := request(t, h, route.method, route.path, nil, map[string]string{"Authorization": authorization})
@@ -302,6 +304,150 @@ func TestMandatoryTokenForAllBusinessRoutes(t *testing.T) {
 	cfg.APIKey = ""
 	h = httpapi.New(store, cfg, log)
 	requireStatus(t, request(t, h, "GET", "/api/v1/courses", nil, map[string]string{"Authorization": "Bearer "}), 401)
+}
+
+func TestStandardAnswersAreImmutableAndOverrideContributions(t *testing.T) {
+	for _, kind := range []string{"single", "multiple", "judgement"} {
+		t.Run(kind, func(t *testing.T) {
+			store, cfg, log := setup(t)
+			h := httpapi.New(store, cfg, log)
+			id := course(t, h)
+			question := single()
+			question.Type = kind
+			if kind == "judgement" {
+				question.Options = []bank.Option{{Key: "A", Text: "正确"}, {Key: "B", Text: "错误"}}
+			}
+			question.CorrectAnswers = []string{"B"}
+			in := uploadInput(id, question)
+			requireStatus(t, request(t, h, "POST", "/api/v1/questions/batch", in, nil), 200)
+			in.Contributor.Username = "另一贡献者"
+			in.Questions[0].CorrectAnswers = []string{"A"}
+			requireStatus(t, request(t, h, "POST", "/api/v1/questions/batch", in, nil), 200)
+			in.Contributor = bank.ContributorInput{SourceURL: "https://mooc.private.example/mooc-ans/work/record-detail?courseId=go-101"}
+			w := request(t, h, "POST", "/api/v1/questions/standard-answers/batch", in, nil)
+			requireStatus(t, w, 200)
+			result := decode[struct {
+				Data               []bank.BatchItem
+				NewStandardAnswers int `json:"new_standard_answers"`
+			}](t, w)
+			if result.NewStandardAnswers != 1 || !result.Data[0].StandardAnswerCreated {
+				t.Fatal(w.Body.String())
+			}
+			questionID := result.Data[0].QuestionID
+			in.Contributor.Username = "重复上传者"
+			w = request(t, h, "POST", "/api/v1/questions/standard-answers/batch", in, nil)
+			requireStatus(t, w, 200)
+			if decode[struct {
+				Count int `json:"new_standard_answers"`
+			}](t, w).Count != 0 {
+				t.Fatal("duplicate standard answer was counted")
+			}
+			in.Questions[0].CorrectAnswers = []string{"B"}
+			requireStatus(t, request(t, h, "POST", "/api/v1/questions/standard-answers/batch", in, nil), 409)
+			in.Contributor.SourceURL = "https://bank.example/?question_id=1"
+			requireStatus(t, request(t, h, "POST", "/api/v1/questions/batch", in, nil), 200)
+			lookup := bank.SearchInput{CourseID: id, Type: kind, Stem: question.Stem, Options: []bank.Option{{Key: "Y", Text: question.Options[1].Text}, {Key: "X", Text: question.Options[0].Text}}}
+			w = request(t, h, "POST", "/api/v1/questions/search", lookup, nil)
+			requireStatus(t, w, 200)
+			view := decode[struct{ Data bank.QuestionView }](t, w).Data
+			if !view.HasAnswer || view.Conflict || view.AnswerSource != "standard" || view.StandardAnswer == nil || len(view.AnswerCandidates) != 1 || view.AnswerCandidates[0].AnswerKeys[0] != "X" || view.StandardAnswer.Contributors[0].Username != "匿名用户" {
+				t.Fatal("standard answer priority, immutability or key remapping failed", w.Body.String())
+			}
+			for _, path := range []string{fmt.Sprintf("/api/v1/questions/%d", questionID), fmt.Sprintf("/api/v1/questions?course_id=%d", id)} {
+				w = request(t, h, "GET", path, nil, nil)
+				requireStatus(t, w, 200)
+				if !strings.Contains(w.Body.String(), `"answer_source":"standard"`) || !strings.Contains(w.Body.String(), `"standard_answer":`) {
+					t.Fatal("standard answer missing from detail/list", w.Body.String())
+				}
+			}
+			var standards int64
+			store.DB.Model(&model.StandardAnswer{}).Count(&standards)
+			if standards != 1 {
+				t.Fatal("standard answer was overwritten or duplicated")
+			}
+		})
+	}
+}
+
+func TestStandardAnswerValidationAndAtomicConflict(t *testing.T) {
+	store, cfg, log := setup(t)
+	h := httpapi.New(store, cfg, log)
+	id := course(t, h)
+	input := uploadInput(id, single())
+	route := "/api/v1/questions/standard-answers/batch"
+	for _, source := range []string{"https://course.example/work", "https://course.example/mooc-ans/work/record-detail-other", "https://course.example/?path=/mooc-ans/work/record-detail"} {
+		input.Contributor.SourceURL = source
+		requireStatus(t, request(t, h, "POST", route, input, nil), 400)
+	}
+	input.Contributor.SourceURL = "https://course.example/mooc-ans/work/record-detail"
+	input.Questions[0].CorrectAnswers = nil
+	requireStatus(t, request(t, h, "POST", route, input, nil), 400)
+	input.Questions[0].CorrectAnswers = []string{"A"}
+	requireStatus(t, request(t, h, "POST", route, input, nil), 200)
+	first := single()
+	first.Stem = "此题应随冲突批次回滚"
+	conflict := single()
+	conflict.CorrectAnswers = []string{"B"}
+	input.Questions = []bank.QuestionInput{first, conflict}
+	w := request(t, h, "POST", route, input, nil)
+	requireStatus(t, w, 409)
+	if !strings.Contains(w.Body.String(), "questions[1]") || !strings.Contains(w.Body.String(), "standard_answer_conflict") {
+		t.Fatal(w.Body.String())
+	}
+	var count int64
+	store.DB.Model(&model.Question{}).Where("stem = ?", first.Stem).Count(&count)
+	if count != 0 {
+		t.Fatal("conflicting standard answer batch was partially committed")
+	}
+	store.DB.Model(&model.StandardAnswer{}).Count(&count)
+	if count != 1 {
+		t.Fatal("standard answers changed after a failed batch")
+	}
+}
+
+func TestConcurrentStandardAnswerImportsKeepFirstAnswer(t *testing.T) {
+	store, _, _ := setup(t)
+	c, _, err := store.CreateCourse(context.Background(), bank.CourseInput{Platform: "测试", ExternalID: "standard-race", Name: "并发标准答案"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const uploads = 12
+	results := make(chan error, uploads)
+	var wg sync.WaitGroup
+	for i := 0; i < uploads; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			q := single()
+			if i%2 == 0 {
+				q.CorrectAnswers = []string{"B"}
+			}
+			in := uploadInput(c.ID, q)
+			in.Contributor.SourceURL = "https://course.example/mooc-ans/work/record-detail"
+			_, err := store.UploadStandardAnswers(context.Background(), in)
+			results <- err
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+	var successes, conflicts int
+	for err := range results {
+		if err == nil {
+			successes++
+		} else if errors.Is(err, bank.ErrStandardAnswerConflict) {
+			conflicts++
+		} else {
+			t.Fatal(err)
+		}
+	}
+	if successes != uploads/2 || conflicts != uploads/2 {
+		t.Fatalf("successes=%d conflicts=%d", successes, conflicts)
+	}
+	var count int64
+	store.DB.Model(&model.StandardAnswer{}).Count(&count)
+	if count != 1 {
+		t.Fatalf("expected one standard answer, got %d", count)
+	}
 }
 
 func TestEmbeddedFrontendAndTokenRedaction(t *testing.T) {

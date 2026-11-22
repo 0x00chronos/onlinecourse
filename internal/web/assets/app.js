@@ -10,7 +10,7 @@
     questionPage: 1, questionTotal: 0, courseQuery: "", questionQuery: "", type: "",
     courseRequest: null, questionRequest: null, courseSequence: 0, questionSequence: 0,
     coursesLoading: false, questionsLoading: false,
-    manualUsername: "", manualRequests: new Set(),
+    manualUsername: "匿名用户", manualRequests: new Set(),
   };
 
   function element(tag, className, text) {
@@ -63,7 +63,7 @@
     state.questionRequest?.abort();
     for (const controller of state.manualRequests) controller.abort();
     state.manualRequests.clear();
-    state.manualUsername = "";
+    state.manualUsername = "匿名用户";
     state.coursesLoading = false;
     state.questionsLoading = false;
     state.token = "";
@@ -279,7 +279,7 @@
     labels.append(element("span", "question-index", String((state.questionPage - 1) * QUESTION_SIZE + index + 1).padStart(2, "0")));
     const typeNames = { single: "单选题", multiple: "多选题", judgement: "判断题" };
     labels.append(element("span", `badge ${question.type === "multiple" ? "badge-multiple" : "badge-type"}`, typeNames[question.type] || "未知题型"));
-    labels.append(element("span", `badge ${question.conflict ? "badge-conflict" : question.has_answer ? "badge-answer" : "badge-unknown"}`, question.conflict ? "答案有分歧" : question.has_answer ? "有参考答案" : "暂无答案"));
+    labels.append(element("span", `badge ${question.conflict ? "badge-conflict" : question.has_answer ? "badge-answer" : "badge-unknown"}`, question.standard_answer ? "标准答案 · 只读" : question.conflict ? "答案有分歧" : question.has_answer ? "有参考答案" : "暂无答案"));
     top.append(labels, element("span", "question-id", `#${question.id}`));
     card.append(top, element("h3", "", question.stem));
     const answerKeys = new Set(!question.conflict && question.has_answer ? question.answer_candidates[0].answer_keys : []);
@@ -298,13 +298,13 @@
       const heading = element("div", "answer-heading");
       const values = element("div", "answer-values");
       candidate.answer_keys.forEach((key, i) => values.append(element("span", "answer-pill", `${key} · ${candidate.answer_texts[i]}`)));
-      heading.append(element("span", "answer-title", question.conflict ? `候选 ${candidateIndex + 1}` : "参考答案"), values);
+      heading.append(element("span", "answer-title", question.standard_answer ? "标准答案" : question.conflict ? `候选 ${candidateIndex + 1}` : "参考答案"), values);
       group.append(heading, attributions(candidate.contributors));
-      group.append(element("p", "attribution", `${candidate.support_count} 位用户提供 · 尚未经人工审核`));
+      group.append(element("p", "attribution", question.standard_answer ? "来自批阅记录的正确答案，查询与填写以此为准。" : `${candidate.support_count} 位用户提供 · 尚未经人工审核`));
       section.append(group);
     });
     card.append(section);
-    card.append(answerEditor(question, index, card));
+    if (!question.standard_answer) card.append(answerEditor(question, index, card));
     if (question.contributors.length) {
       const details = element("details", "sources");
       details.append(element("summary", "", `查看来源与贡献记录（${question.contributors.length}）`));
@@ -358,9 +358,8 @@
     author.type = "text";
     author.value = state.manualUsername;
     author.maxLength = 100;
-    author.required = true;
     author.autocomplete = "off";
-    author.placeholder = "输入用户名";
+    author.placeholder = "匿名用户";
     authorLabel.append(author);
     const feedback = element("p", "form-error");
     feedback.setAttribute("role", "alert");
@@ -389,9 +388,9 @@
       event.preventDefault();
       if (save.disabled) return;
       const correctAnswers = inputs.filter(input => input.checked).map(input => input.value);
-      const username = author.value.normalize("NFC").replace(/\s+/gu, " ").trim();
-      if (!correctAnswers.length || !username) {
-        feedback.textContent = "请选择答案并填写贡献者署名。";
+      const username = author.value.normalize("NFC").replace(/\s+/gu, " ").trim() || "匿名用户";
+      if (!correctAnswers.length) {
+        feedback.textContent = "请选择答案。";
         feedback.hidden = false;
         return;
       }

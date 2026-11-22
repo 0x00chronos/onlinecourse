@@ -25,6 +25,8 @@ type ValidationError struct{ Message string }
 func (e *ValidationError) Error() string { return e.Message }
 func invalid(message string) error       { return &ValidationError{message} }
 
+var ErrStandardAnswerConflict = errors.New("标准答案已存在且与本次上传不同，禁止覆盖")
+
 type Store struct{ DB *gorm.DB }
 type CourseInput struct {
 	Platform   string `json:"platform"`
@@ -57,9 +59,10 @@ type SearchInput struct {
 	Options  []Option `json:"options"`
 }
 type BatchItem struct {
-	QuestionID          uint64 `json:"question_id"`
-	QuestionCreated     bool   `json:"question_created"`
-	ContributionCreated bool   `json:"contribution_created"`
+	QuestionID            uint64 `json:"question_id"`
+	QuestionCreated       bool   `json:"question_created"`
+	ContributionCreated   bool   `json:"contribution_created"`
+	StandardAnswerCreated bool   `json:"standard_answer_created"`
 }
 type Attribution struct {
 	Username    string    `json:"username"`
@@ -83,6 +86,8 @@ type QuestionView struct {
 	Conflict         bool              `json:"conflict"`
 	Contributors     []Attribution     `json:"contributors"`
 	CreatedAt        time.Time         `json:"created_at"`
+	StandardAnswer   *AnswerCandidate  `json:"standard_answer,omitempty"`
+	AnswerSource     string            `json:"answer_source"`
 }
 
 func Normalize(s string) string { return strings.Join(strings.Fields(norm.NFC.String(s)), " ") }
@@ -187,10 +192,21 @@ func normalizeQuestion(in QuestionInput) (model.Question, []string, error) {
 }
 
 func (s *Store) Upload(ctx context.Context, in BatchInput) ([]BatchItem, error) {
+	return s.upload(ctx, in, false)
+}
+
+func (s *Store) UploadStandardAnswers(ctx context.Context, in BatchInput) ([]BatchItem, error) {
+	return s.upload(ctx, in, true)
+}
+
+func (s *Store) upload(ctx context.Context, in BatchInput, standard bool) ([]BatchItem, error) {
 	if in.CourseID == 0 || len(in.Questions) < 1 || len(in.Questions) > 100 {
 		return nil, invalid("course_id 必填；每批 1–100 道题")
 	}
 	in.Contributor.Username = Normalize(in.Contributor.Username)
+	if in.Contributor.Username == "" {
+		in.Contributor.Username = "匿名用户"
+	}
 	in.Contributor.SourceURL = strings.TrimSpace(in.Contributor.SourceURL)
 	if !bounded(in.Contributor.Username, 100) || !bounded(in.Contributor.SourceURL, 2048) {
 		return nil, invalid("contributor.username/source_url 必填且长度分别不能超过 100/2048")
@@ -199,12 +215,18 @@ func (s *Store) Upload(ctx context.Context, in BatchInput) ([]BatchItem, error) 
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
 		return nil, invalid("source_url 必须是无用户名密码的 http(s) URL")
 	}
+	if standard && (u.Path != "/mooc-ans/work/record-detail" && u.Path != "/mooc-ans/work/record-detail/") {
+		return nil, invalid("标准答案仅接受 /mooc-ans/work/record-detail 批阅详情页来源")
+	}
 	// Validate the entire batch before writing anything.
 	questions, answers := make([]model.Question, len(in.Questions)), make([][]string, len(in.Questions))
 	for i, input := range in.Questions {
 		q, a, err := normalizeQuestion(input)
 		if err != nil {
 			return nil, invalid(fmt.Sprintf("questions[%d]: %s", i, err))
+		}
+		if standard && len(a) == 0 {
+			return nil, invalid(fmt.Sprintf("questions[%d]: 标准答案不能为空，仅上传页面明确展示正确答案的题目", i))
 		}
 		q.CourseID = in.CourseID
 		questions[i], answers[i] = q, a
@@ -216,7 +238,7 @@ func (s *Store) Upload(ctx context.Context, in BatchInput) ([]BatchItem, error) 
 			return err
 		}
 		for i, q := range questions {
-			result := tx.Omit("Course", "Contributions").Clauses(clause.OnConflict{DoNothing: true}).Create(&q)
+			result := tx.Omit("Course", "Contributions", "StandardAnswer").Clauses(clause.OnConflict{DoNothing: true}).Create(&q)
 			if result.Error != nil {
 				return result.Error
 			}
@@ -225,13 +247,30 @@ func (s *Store) Upload(ctx context.Context, in BatchInput) ([]BatchItem, error) 
 				return err
 			}
 			encoded, _ := json.Marshal(answers[i])
+			if standard {
+				answer := model.StandardAnswer{QuestionID: q.ID, AnswerJSON: string(encoded), Username: in.Contributor.Username, SourceURL: in.Contributor.SourceURL}
+				result = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&answer)
+				if result.Error != nil {
+					return result.Error
+				}
+				answerCreated := result.RowsAffected > 0
+				var existing model.StandardAnswer
+				if err := tx.Where("question_id = ?", q.ID).First(&existing).Error; err != nil {
+					return err
+				}
+				if existing.AnswerJSON != string(encoded) {
+					return fmt.Errorf("questions[%d]: %w", i, ErrStandardAnswerConflict)
+				}
+				items = append(items, BatchItem{QuestionID: q.ID, QuestionCreated: created, StandardAnswerCreated: answerCreated})
+				continue
+			}
 			contribution := model.Contribution{QuestionID: q.ID, Username: in.Contributor.Username, SourceURL: in.Contributor.SourceURL, AnswerJSON: string(encoded)}
 			contribution.Identity = hash([]string{strconv.FormatUint(q.ID, 10), contribution.Username, contribution.SourceURL, contribution.AnswerJSON})
 			result = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&contribution)
 			if result.Error != nil {
 				return result.Error
 			}
-			items = append(items, BatchItem{q.ID, created, result.RowsAffected > 0})
+			items = append(items, BatchItem{QuestionID: q.ID, QuestionCreated: created, ContributionCreated: result.RowsAffected > 0})
 		}
 		return nil
 	})
@@ -246,7 +285,7 @@ func (s *Store) Search(ctx context.Context, in SearchInput) (*QuestionView, erro
 	if err != nil {
 		return nil, err
 	}
-	err = s.DB.WithContext(ctx).Preload("Contributions", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).Where("course_id = ? AND fingerprint = ?", in.CourseID, q.Fingerprint).First(&q).Error
+	err = s.DB.WithContext(ctx).Preload("StandardAnswer").Preload("Contributions", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).Where("course_id = ? AND fingerprint = ?", in.CourseID, q.Fingerprint).First(&q).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -260,7 +299,7 @@ func (s *Store) Search(ctx context.Context, in SearchInput) (*QuestionView, erro
 
 func (s *Store) Get(ctx context.Context, id uint64) (QuestionView, error) {
 	var q model.Question
-	if err := s.DB.WithContext(ctx).Preload("Contributions", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).First(&q, id).Error; err != nil {
+	if err := s.DB.WithContext(ctx).Preload("StandardAnswer").Preload("Contributions", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).First(&q, id).Error; err != nil {
 		return QuestionView{}, err
 	}
 	return View(q, nil)
@@ -329,6 +368,38 @@ func View(q model.Question, currentOptions []Option) (QuestionView, error) {
 		v.AnswerCandidates = append(v.AnswerCandidates, *groups[key])
 	}
 	v.HasAnswer, v.Conflict = len(groups) > 0, len(groups) > 1
+	v.AnswerSource = "none"
+	if v.HasAnswer {
+		v.AnswerSource = "contribution"
+	}
+	if standard := q.StandardAnswer; standard != nil {
+		var answers []string
+		if err := json.Unmarshal([]byte(standard.AnswerJSON), &answers); err != nil {
+			return v, err
+		}
+		answerSet := map[string]bool{}
+		for _, answer := range answers {
+			if _, ok := byText[answer]; !ok {
+				return v, errors.New("stored standard answer does not match question options")
+			}
+			answerSet[answer] = true
+		}
+		if len(answerSet) == 0 {
+			return v, errors.New("stored standard answer is empty")
+		}
+		attribution := Attribution{standard.Username, standard.SourceURL, standard.CreatedAt}
+		candidate := AnswerCandidate{AnswerKeys: []string{}, AnswerTexts: []string{}, SupportCount: 1, Contributors: []Attribution{attribution}}
+		for _, opt := range options {
+			if answerSet[optionText(q.Type, opt.Text)] {
+				candidate.AnswerKeys = append(candidate.AnswerKeys, opt.Key)
+				candidate.AnswerTexts = append(candidate.AnswerTexts, opt.Text)
+			}
+		}
+		v.StandardAnswer = &candidate
+		v.AnswerCandidates = []AnswerCandidate{candidate}
+		v.Contributors = append(v.Contributors, attribution)
+		v.AnswerSource, v.HasAnswer, v.Conflict = "standard", true, false
+	}
 	return v, nil
 }
 
