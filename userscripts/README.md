@@ -1,6 +1,6 @@
 # 超星 MOOC 油猴脚本
 
-文件为 `chaoxing-questionbank.user.js`，当前版本 `0.2.4`。支持私有化超星章节测验、旧版作业、新版 `.questionLi` 和 `/mooc-ans/work/record-detail` 批阅记录布局，题型包含单选、多选和判断题。
+文件为 `chaoxing-questionbank.user.js`，当前版本 `0.2.5`。支持私有化超星章节测验、旧版作业、新版 `.questionLi` 和 `/mooc-ans/work/record-detail`、`/mooc-ans/work/selectWorkQuestionYiPiYue` 已批阅布局，题型包含单选、多选和判断题。
 
 ## 安装和首次配置
 
@@ -27,7 +27,7 @@
 
 ## 答案采集和填写规则
 
-- `/mooc-ans/work/record-detail`（含查询参数和可选结尾 `/`）页面或同源 frame 内出现题目时，显示“上传标准答案”。点击后仅将该路径页面明确可见的正确答案发送至 `/api/v1/questions/standard-answers/batch`；未展示正确答案的题目跳过。其他页面不开放标准上传。
+- `/mooc-ans/work/record-detail` 和 `/mooc-ans/work/selectWorkQuestionYiPiYue`（含查询参数和可选结尾 `/`）页面或同源 frame 内出现题目时，显示“上传标准答案”。点击后仅将该路径页面明确可见的正确答案发送至 `/api/v1/questions/standard-answers/batch`；未展示正确答案的题目跳过。其他页面不开放标准上传。
 - 标准上传固定使用已知平台答案区域，不使用自定义 `correctAnswer` 选择器提升答案。普通“上传采集”仍写入贡献记录。
 - 批阅记录中无题型 input 的题目按前面的 `.Cy_TItle1` 分组标题识别；判断题没有选项控件时规范化为 `A=正确 / B=错误`，从“正确答案”读取结果。批阅记录为只读页面，不在其上执行填写。
 - 后端有标准答案时，查询与填写优先使用它，即使存在不同普通贡献也以标准答案为准。题库页面显示标准答案只读，不提供修改入口。同标准答案重复上传会去重，不同答案返回 409 并保留原标准答案。

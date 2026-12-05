@@ -17,9 +17,9 @@ async function waitFor(condition, label, timeout = 10000) {
   while (Date.now() < until) { if (condition()) return; await delay(20); }
   throw new Error(`Timed out: ${label}`);
 }
-function page(name, baseURL, token, prepare = () => {}) {
+function page(name, baseURL, token, prepare = () => {}, reviewedPath = 'record-detail') {
   const dom = new JSDOM(fs.readFileSync(path.join(__dirname, 'fixtures', `${name}.html`), 'utf8'), {
-    url: `https://mooc.private.example${name === 'record-detail' ? '/mooc-ans/work/record-detail' : '/mooc2/work/dowork'}?courseid=go-101&enc=PRIVATE`, runScripts: 'outside-only',
+    url: `https://mooc.private.example${name === 'record-detail' ? `/mooc-ans/work/${reviewedPath}` : '/mooc2/work/dowork'}?courseid=go-101&enc=PRIVATE`, runScripts: 'outside-only',
   });
   const window = dom.window;
   prepare(window.document);
@@ -75,7 +75,7 @@ function page(name, baseURL, token, prepare = () => {}) {
     const body = await install.text();
     assert(body.startsWith('// ==UserScript==')); assert(!body.includes(token));
     assert.equal((await fetch(`${baseURL}/api/v1/courses`)).status, 401);
-    assert.equal((await (await fetch(`${baseURL}/healthz`)).json()).version, '0.2.4');
+    assert.equal((await (await fetch(`${baseURL}/healthz`)).json()).version, '0.2.5');
 
     const legacy = page('legacy', baseURL, token); pages.push(legacy);
     assert(legacy.status.includes('识别 2 题'));
@@ -188,6 +188,11 @@ function page(name, baseURL, token, prepare = () => {}) {
     review.click('上传标准答案');
     await waitFor(() => review.status.includes('标准答案上传完成'), 'record detail duplicate standard upload');
     assert(review.status.includes('新增标准答案 0'), review.status);
+    const marked = page('record-detail', baseURL, token, () => {}, 'selectWorkQuestionYiPiYue/'); pages.push(marked);
+    assert(marked.status.includes('识别 20 题'), marked.status);
+    marked.click('上传标准答案');
+    await waitFor(() => marked.status.includes('标准答案上传完成'), 'marked work page standard upload');
+    assert(marked.status.includes('新增标准答案 0'), marked.status);
     const standardList = await (await fetch(`${baseURL}/api/v1/questions?course_id=${courseID}&type=judgement`, { headers })).json();
     const reviewedJudgements = standardList.data.filter(question => question.standard_answer);
     assert.equal(reviewedJudgements.length, 10);
@@ -198,7 +203,7 @@ function page(name, baseURL, token, prepare = () => {}) {
     await waitFor(() => wrong.status.includes('Token 无效'), '401 handling');
     assert(wrong.window.document.querySelectorAll('[aria-checked="true"]').length === 0);
     assert(!output.includes(token));
-    console.log('Integration passed: authenticated uploads, standard answer priority over conflicts and read-only query UI, 20-question record-detail upload/dedup with anonymous attribution, reordered filling, manual answers and 401 handling; isolated SQLite.');
+    console.log('Integration passed: authenticated uploads, standard answer priority, read-only query UI, both reviewed paths upload/dedup with anonymous attribution, reordered filling, manual answers and 401 handling; isolated SQLite.');
   } finally {
     pages.forEach(item => item.dom.window.close());
     if (server.exitCode === null) server.kill('SIGTERM');

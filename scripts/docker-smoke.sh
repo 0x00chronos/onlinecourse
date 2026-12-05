@@ -56,7 +56,7 @@ test "$(docker exec "$container" id -u)" = 10001
 test "$(docker exec "$container" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/v1/courses)" = 401
 docker exec "$container" curl -fsS http://127.0.0.1:8080/ | grep '<html' >/dev/null
 docker exec "$container" curl -fsS http://127.0.0.1:8080/userscripts/chaoxing-questionbank.user.js | grep '==UserScript==' >/dev/null
-docker exec "$container" curl -fsS http://127.0.0.1:8080/healthz | grep '"version":"0.2.4"' >/dev/null
+docker exec "$container" curl -fsS http://127.0.0.1:8080/healthz | grep '"version":"0.2.5"' >/dev/null
 course_response="$(docker exec "$container" curl -fsS http://127.0.0.1:8080/api/v1/courses \
   -H 'Authorization: Bearer isolated-container-smoke-test' \
   -H 'Content-Type: application/json' \
@@ -66,7 +66,7 @@ course_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id
 test "$(docker exec "$container" curl -s -o /dev/null -w '%{http_code}' \
   http://127.0.0.1:8080/api/v1/questions/standard-answers/batch -H 'Content-Type: application/json' -d '{}')" = 401
 cat > "$temp_dir/standard.json" <<JSON
-{"course_id":$course_id,"contributor":{"source_url":"https://mooc.example/mooc-ans/work/record-detail"},"questions":[
+{"course_id":$course_id,"contributor":{"source_url":"https://mooc.example/mooc-ans/work/selectWorkQuestionYiPiYue"},"questions":[
 {"type":"single","stem":"Single smoke","options":[{"key":"A","text":"one"},{"key":"B","text":"two"}],"correct_answers":["A"]},
 {"type":"multiple","stem":"Multiple smoke","options":[{"key":"A","text":"one"},{"key":"B","text":"two"}],"correct_answers":["A","B"]},
 {"type":"judgement","stem":"Judgement smoke","options":[{"key":"A","text":"true"},{"key":"B","text":"false"}],"correct_answers":["B"]}]}

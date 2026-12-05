@@ -375,7 +375,7 @@ func TestStandardAnswerValidationAndAtomicConflict(t *testing.T) {
 	id := course(t, h)
 	input := uploadInput(id, single())
 	route := "/api/v1/questions/standard-answers/batch"
-	for _, source := range []string{"https://course.example/work", "https://course.example/mooc-ans/work/record-detail-other", "https://course.example/?path=/mooc-ans/work/record-detail"} {
+	for _, source := range []string{"https://course.example/work", "https://course.example/mooc-ans/work/record-detail-other", "https://course.example/mooc-ans/work/selectWorkQuestionYiPiYue-other", "https://course.example/?path=/mooc-ans/work/selectWorkQuestionYiPiYue", "https://course.example/?path=/mooc-ans/work/record-detail"} {
 		input.Contributor.SourceURL = source
 		requireStatus(t, request(t, h, "POST", route, input, nil), 400)
 	}
@@ -384,6 +384,14 @@ func TestStandardAnswerValidationAndAtomicConflict(t *testing.T) {
 	requireStatus(t, request(t, h, "POST", route, input, nil), 400)
 	input.Questions[0].CorrectAnswers = []string{"A"}
 	requireStatus(t, request(t, h, "POST", route, input, nil), 200)
+	for _, source := range []string{"https://course.example/mooc-ans/work/selectWorkQuestionYiPiYue", "https://course.example/mooc-ans/work/selectWorkQuestionYiPiYue/?courseId=1"} {
+		input.Contributor.SourceURL = source
+		w := request(t, h, "POST", route, input, nil)
+		requireStatus(t, w, 200)
+		if !strings.Contains(w.Body.String(), `"new_standard_answers":0`) {
+			t.Fatal("the second reviewed page should reuse the existing standard answer", w.Body.String())
+		}
+	}
 	first := single()
 	first.Stem = "此题应随冲突批次回滚"
 	conflict := single()

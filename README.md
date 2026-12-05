@@ -1,6 +1,6 @@
 # 网课题库 · 服务端与查询页面
 
-当前版本 **0.2.4**。Go HTTP API、内置 Web 查询页面和超星 MOOC 油猴脚本。支持单选、多选和判断题，标准答案独立保存且只读；查询与填写优先使用标准答案，没有标准答案时使用普通贡献答案。
+当前版本 **0.2.5**。Go HTTP API、内置 Web 查询页面和超星 MOOC 油猴脚本。支持单选、多选和判断题，标准答案独立保存且只读；查询与填写优先使用标准答案，没有标准答案时使用普通贡献答案。
 
 超星脚本安装地址：启动服务后访问 [安装脚本](http://127.0.0.1:8080/userscripts/chaoxing-questionbank.user.js)。私有平台配置、适配方式和验证步骤见 [userscripts/README.md](userscripts/README.md)。
 
@@ -17,7 +17,7 @@ go run ./cmd/server -config config.yaml
 
 ```sh
 curl http://127.0.0.1:8080/healthz
-# {"status":"ok","version":"0.2.4"}
+# {"status":"ok","version":"0.2.5"}
 
 go test ./...
 go test -race ./...
@@ -50,7 +50,7 @@ openssl rand -hex 32
 
 ```sh
 docker login ghcr.io -u 0x00chronos
-export IMAGE=ghcr.io/0x00chronos/onlinecourse:0.2.4
+export IMAGE=ghcr.io/0x00chronos/onlinecourse:0.2.5
 docker compose pull
 docker compose up -d --no-build --wait
 docker compose ps
@@ -93,8 +93,8 @@ bash scripts/docker-smoke.sh onlinecourse:local
 | Actions 页面手动运行 | 执行测试；在 `main` 或 `v*` 标签上运行时发布 | 与对应分支/标签一致 |
 
 ```sh
-git tag v0.2.4
-git push origin v0.2.4
+git tag v0.2.5
+git push origin v0.2.5
 ```
 
 `latest` 跟随主分支；版本部署建议指定完整版本或 SHA 标签。发布使用 GitHub 自动提供的 `GITHUB_TOKEN`，仅发布任务授予 `packages: write`，无需额外保存 Docker 密码。首次发布的 GHCR 包默认为私有；不要在包设置中将其改为公开。仓库和镜像的权限行为见 [GitHub Container Registry 文档](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)，双架构构建方式见 [Docker 官方文档](https://docs.docker.com/build/ci/github-actions/multi-platform/)。
@@ -272,7 +272,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/questions/batch \
 
 ### 标准答案导入（0.2.4）
 
-`POST /api/v1/questions/standard-answers/batch` 沿用普通批量上传的 JSON 结构与 Token。`contributor.source_url` 的路径必须为 `/mooc-ans/work/record-detail`（可带参数或结尾 `/`），每题必须包含非空 `correct_answers`。`contributor.username` 留空默认使用“匿名用户”。
+`POST /api/v1/questions/standard-answers/batch` 沿用普通批量上传的 JSON 结构与 Token。`contributor.source_url` 的路径必须为 `/mooc-ans/work/record-detail` 或 `/mooc-ans/work/selectWorkQuestionYiPiYue`（可带参数或结尾 `/`），每题必须包含非空 `correct_answers`。`contributor.username` 留空默认使用“匿名用户”。
 
 成功响应新增 `new_standard_answers` 计数，逐题返回 `standard_answer_created`。重复提交同一标准答案返回 200 且新增数为 0；不同标准答案返回 `409 / standard_answer_conflict`，包含批内题号，整批不写入。普通上传不能修改标准答案；对标准答案的 PUT/PATCH/DELETE 没有开放路由。
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         超星 MOOC · 私有题库采集与填写
 // @namespace    onlinecourse.local
-// @version      0.2.4
+// @version      0.2.5
 // @description  单选/多选/判断题采集、可见正确答案上传、私有题库查询与填写，保留贡献者鸣谢。
 // @match        *://*.chaoxing.com/*
 // @match        *://*/mycourse/*
@@ -27,7 +27,7 @@
 // https://github.com/ltxhhz/getChaoXingTopic/blob/master/export2.js
 (() => {
   "use strict";
-  const VERSION = "0.2.4";
+  const VERSION = "0.2.5";
   const TYPE_NAMES = { single: "单选", multiple: "多选", judgement: "判断" };
   const HOST_ID = "onlinecourse-chaoxing-panel";
   const STORAGE_KEY = "onlinecourse-chaoxing-v1";
@@ -43,10 +43,10 @@
   const TYPE_SELECTOR = "input[id^='answertype'],input[name^='answertype'],input[name^='type']:not([name='type']),[data-question-type]";
   const PRIVATE_SOURCE_KEYS = new Set(["courseid", "clazzid", "classid", "workid", "knowledgeid", "jobid", "id", "examid", "paperid"]);
   const normalize = (value) => String(value ?? "").normalize("NFC").replace(/\s+/gu, " ").trim();
-  function isRecordDetail(value) {
+  function isReviewedWorkPage(value) {
     try {
       const url = new URL(value);
-      return ["http:", "https:"].includes(url.protocol) && /^\/mooc-ans\/work\/record-detail\/?$/u.test(url.pathname);
+      return ["http:", "https:"].includes(url.protocol) && /^\/mooc-ans\/work\/(?:record-detail|selectWorkQuestionYiPiYue)\/?$/u.test(url.pathname);
     } catch { return false; }
   }
   function judgementText(value) {
@@ -164,7 +164,7 @@
       if (value !== "") return null;
     }
     // Record detail pages group read-only questions under sibling type headings.
-    if (isRecordDetail(root.ownerDocument.URL)) {
+    if (isReviewedWorkPage(root.ownerDocument.URL)) {
       for (let current = root; current?.parentElement; current = current.parentElement) {
         for (let sibling = current.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
           if (!sibling.matches(".Cy_TItle1")) continue;
@@ -235,7 +235,7 @@
       }
       return [];
     })();
-    const readOnlyJudgement = type === "judgement" && rows.length === 0 && isRecordDetail(root.ownerDocument.URL);
+    const readOnlyJudgement = type === "judgement" && rows.length === 0 && isReviewedWorkPage(root.ownerDocument.URL);
     if (!readOnlyJudgement && (rows.length < 2 || rows.length > 26)) fail("选项数量不在 2–26 范围");
     if (type === "judgement" && !readOnlyJudgement && rows.length !== 2) fail("判断题必须包含两个选项");
     const optionNodes = rows.map((row) => first(row, selectorList(custom, "optionText")) || row);
@@ -272,7 +272,7 @@
     return { type: question.type, stem: question.stem, options: question.options.map(({ key, text: value }) => ({ key, text: value })), correct_answers: [...question.correct_answers] };
   }
   function standardQuestions(questions) {
-    return questions.filter((question) => isRecordDetail(question.doc.URL)).map((question) => ({
+    return questions.filter((question) => isReviewedWorkPage(question.doc.URL)).map((question) => ({
       ...question,
       // Standard uploads use only known platform answer regions. A custom
       // selector for ordinary collection cannot promote "my answer" to standard.
@@ -324,7 +324,7 @@
   }
   async function fillQuestion(question, result, { overwrite = false, custom = {}, delay = 100 } = {}) {
     const candidate = validatedCandidate(question, result);
-    if (isRecordDetail(question.doc.URL)) fail("批阅记录为只读页面，请在作答页面填写");
+    if (isReviewedWorkPage(question.doc.URL)) fail("批阅记录为只读页面，请在作答页面填写");
     if (!question.root.isConnected) fail("题目节点已被替换，请重新扫描");
     const current = extractQuestion(question.root, custom);
     if (signature(current) !== signature(question)) fail("页面题目已变化，请重新扫描");
@@ -446,7 +446,7 @@
     return result;
   }
 
-  const core = { VERSION, SELECTORS, normalize, isRecordDetail, cleanStem, sourceURL, detectContext, parseChoiceAnswer, extractQuestion, scan, standardQuestions, selected, payload, validatedCandidate, fillQuestion, validateSelectors, connection, request, batches };
+  const core = { VERSION, SELECTORS, normalize, isReviewedWorkPage, cleanStem, sourceURL, detectContext, parseChoiceAnswer, extractQuestion, scan, standardQuestions, selected, payload, validatedCandidate, fillQuestion, validateSelectors, connection, request, batches };
   if (typeof module === "object" && module.exports) { module.exports = core; return; }
 
   // The UI and extension storage stay in the userscript sandbox.
@@ -572,7 +572,7 @@
       busy = value; stop.disabled = !value; save.disabled = value;
       for (const button of Object.values(buttons)) button.disabled = value;
       buttons.standard.disabled = value || !standardQuestions(snapshot.questions).length;
-      buttons.fill.disabled = value || isRecordDetail(doc.URL);
+      buttons.fill.disabled = value || isReviewedWorkPage(doc.URL);
       inputs.username.disabled = value;
       diagnostics.disabled = value;
     }
@@ -637,9 +637,9 @@
       });
       for (const issue of snapshot.issues) log("适配", `${issue.index ? `第 ${issue.index} 个容器：` : ""}${issue.reason}`, "warn");
       const answered = snapshot.questions.filter((question) => question.correct_answers.length).length;
-      buttons.standard.hidden = !documents(doc).found.some((current) => isRecordDetail(current.URL));
+      buttons.standard.hidden = !documents(doc).found.some((current) => isReviewedWorkPage(current.URL));
       buttons.standard.disabled = !standardQuestions(snapshot.questions).length;
-      buttons.fill.disabled = isRecordDetail(doc.URL);
+      buttons.fill.disabled = isReviewedWorkPage(doc.URL);
       message(`识别 ${snapshot.questions.length} 题 · 可见正确答案 ${answered} 题 · 提示 ${snapshot.issues.length} 项`);
       log("扫描", `已扫描 ${snapshot.documents} 个文档，识别 ${snapshot.questions.length} 道单选/多选/判断题`);
       return snapshot.questions;

@@ -12,8 +12,9 @@ function fixture(name = 'legacy', url = 'https://mooc.private.example/mooc2/work
   });
 }
 
-test('record detail: parse 3 multiple, 7 single and 10 control-free judgements using section headings', async () => {
-  const dom = fixture('record-detail', 'https://mooc.private.example/mooc-ans/work/record-detail?courseId=go-101&enc=SECRET');
+for (const path of ['record-detail', 'selectWorkQuestionYiPiYue']) {
+test(`${path}: parse 3 multiple, 7 single and 10 control-free judgements using section headings`, async () => {
+  const dom = fixture('record-detail', `https://mooc.private.example/mooc-ans/work/${path}?courseId=go-101&enc=SECRET`);
   const result = core.scan(dom.window.document);
   assert.deepEqual(result.issues, []);
   assert.equal(result.questions.length, 20);
@@ -38,10 +39,14 @@ test('record detail: parse 3 multiple, 7 single and 10 control-free judgements u
   assert.equal(core.scan(dom.window.document).questions[0].type, 'multiple');
   dom.window.close();
 });
+}
 
-test('standard collection requires the exact record-detail path and visible platform correct answers', () => {
-  for (const url of ['https://mooc.example/mooc-ans/work/record-detail', 'https://mooc.example/mooc-ans/work/record-detail/?id=1']) assert(core.isRecordDetail(url));
-  for (const url of ['https://mooc.example/mooc-ans/work/record-detail-other', 'https://mooc.example/work?next=/mooc-ans/work/record-detail', 'not a url']) assert(!core.isRecordDetail(url));
+test('standard collection requires an exact reviewed page path and visible platform correct answers', () => {
+  for (const path of ['record-detail', 'selectWorkQuestionYiPiYue']) {
+    for (const suffix of ['', '/?id=1']) assert(core.isReviewedWorkPage(`https://mooc.example/mooc-ans/work/${path}${suffix}`));
+    for (const url of [`https://mooc.example/mooc-ans/work/${path}-other`, `https://mooc.example/work?next=/mooc-ans/work/${path}`]) assert(!core.isReviewedWorkPage(url));
+  }
+  assert(!core.isReviewedWorkPage('not a url'));
   const dom = fixture('record-detail', 'https://mooc.example/mooc-ans/work/record-detail');
   const root = dom.window.document.querySelector('.TiMu');
   const correct = root.querySelector('.Py_answer > span');
@@ -70,7 +75,7 @@ test('standard candidate takes precedence over conflicting contribution answers 
   dom.window.close();
 });
 
-test('panel keeps anonymous contributor beside actions and only enables standard uploads on record detail', async () => {
+test('panel keeps anonymous contributor beside actions and enables standard uploads on the marked page', async () => {
   let saved = { baseURL: 'https://bank.example', token: 'TEST-TOKEN', interval: 0 };
   function open(name, url) {
     const dom = fixture(name, url);
@@ -102,7 +107,7 @@ test('panel keeps anonymous contributor beside actions and only enables standard
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(regular.calls.length, 0);
   regular.dom.window.close();
-  const review = open('record-detail', 'https://mooc.example/mooc-ans/work/record-detail?courseId=go-101');
+  const review = open('record-detail', 'https://mooc.example/mooc-ans/work/selectWorkQuestionYiPiYue?courseId=go-101');
   assert.equal(review.standard.hidden, false);
   assert.equal(review.standard.disabled, false);
   assert([...review.shadow.querySelectorAll('button')].find(b => b.textContent === '查询并填写').disabled);
@@ -117,7 +122,7 @@ test('panel keeps anonymous contributor beside actions and only enables standard
   author.value = '自定义署名'; author.dispatchEvent(new review.window.Event('input'));
   assert.equal(saved.sites['https://mooc.example'].username, '自定义署名');
   review.dom.window.close();
-  const reopened = open('record-detail', 'https://mooc.example/mooc-ans/work/record-detail?courseId=go-101');
+  const reopened = open('record-detail', 'https://mooc.example/mooc-ans/work/selectWorkQuestionYiPiYue?courseId=go-101');
   assert.equal(reopened.shadow.querySelector('.contributor input').value, '自定义署名');
   reopened.dom.window.close();
 });

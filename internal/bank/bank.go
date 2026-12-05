@@ -215,8 +215,12 @@ func (s *Store) upload(ctx context.Context, in BatchInput, standard bool) ([]Bat
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
 		return nil, invalid("source_url 必须是无用户名密码的 http(s) URL")
 	}
-	if standard && (u.Path != "/mooc-ans/work/record-detail" && u.Path != "/mooc-ans/work/record-detail/") {
-		return nil, invalid("标准答案仅接受 /mooc-ans/work/record-detail 批阅详情页来源")
+	if standard {
+		switch strings.TrimSuffix(u.Path, "/") {
+		case "/mooc-ans/work/record-detail", "/mooc-ans/work/selectWorkQuestionYiPiYue":
+		default:
+			return nil, invalid("标准答案仅接受 /mooc-ans/work/record-detail 或 /mooc-ans/work/selectWorkQuestionYiPiYue 已批阅页面来源")
+		}
 	}
 	// Validate the entire batch before writing anything.
 	questions, answers := make([]model.Question, len(in.Questions)), make([][]string, len(in.Questions))
